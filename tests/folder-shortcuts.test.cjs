@@ -104,3 +104,18 @@ test('invalid shortcut is rejected instead of opening a folder', () => {
     assert.match(messages[0][0], /Invalid/);
     assert.equal(historyCalls.length, 1);
 });
+
+test('direct Android intent is an explicit package-targeted URI with safe fallback', () => {
+    const {run} = harness();
+    const url = run(`shortcutIntentUrl(['${A}'], 'Study & Audit')`);
+    assert.ok(url.startsWith('intent://shortcut?ids=' + A + '&name=Study%20%26%20Audit'));
+    assert.ok(url.includes('scheme=pooldrive;action=android.intent.action.VIEW;package=io.github.dhbhojani12.pooldrive;'));
+    assert.ok(url.includes(encodeURIComponent('https://example.test/PoolDrive/#folder=' + A + '&shortcutHelp=1')));
+});
+test('Android Share payload is explicit, single-line label plus private folder URL', () => {
+    const {run} = harness();
+    const payload = run(`shortcutShareData(['${A}', '${B}'], 'Study\\nAudit')`);
+    assert.equal(payload.title, 'Create PoolDrive shortcut');
+    assert.equal(payload.text, 'PoolDrive folder shortcut\nStudy Audit\nhttps://example.test/PoolDrive/#folder=' + A + ',' + B);
+    assert.equal(payload.text.split('\n').length, 3);
+});

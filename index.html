@@ -944,7 +944,10 @@ async function openPendingFolderShortcut() {
     // Re-resolve the pooled folder when additional accounts are reconnected.
     if (accounts.every(isLive)) pendingFolderShortcut = null;
     await reload();
-    if (request.help) toast('In your browser menu, choose Add to Home screen → Create shortcut, if available.');
+    if (request.help) {
+      const last = target[target.length - 1];
+      showFolderShortcut({name: last.name, refs: request.ids.map(id => ({id}))}, true);
+    }
   } else {
     if (accounts.every(isLive)) pendingFolderShortcut = null;
     await reload();
@@ -960,23 +963,38 @@ function readFolderShortcut() {
   pendingFolderShortcut = { ids, help: p.get('shortcutHelp') === '1' };
   return true;
 }
-function showFolderShortcut(it) {
+function shortcutName(name) {
+  return Array.from(String(name || 'PoolDrive folder').replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim()).slice(0, 120).join('') || 'PoolDrive folder';
+}
+// Explicit Chrome anchor and a platform Share sheet are independent routes to
+// the same native pin confirmation. Neither changes folder permissions.
+function shortcutIntentUrl(ids, name) {
+  return 'intent://shortcut?ids=' + encodeURIComponent(ids.join(',')) +
+    '&name=' + encodeURIComponent(shortcutName(name)) +
+    '#Intent;scheme=pooldrive;action=android.intent.action.VIEW;package=io.github.dhbhojani12.pooldrive;S.browser_fallback_url=' +
+    encodeURIComponent(folderShortcutUrl(ids, true)) + ';end';
+}
+function shortcutShareData(ids, name) {
+  return {title: 'Create PoolDrive shortcut', text: 'PoolDrive folder shortcut\n' + shortcutName(name) + '\n' + folderShortcutUrl(ids)};
+}
+function showFolderShortcut(it, fallback = false) {
   const ids = shortcutIds((it.refs || []).map(r => r.id).join(','));
   if (!ids.length) return toast('This folder cannot be added as a shortcut.', true);
   const url = folderShortcutUrl(ids);
   const android = /Android/i.test(navigator.userAgent);
-  // An explicit user tap opens the native confirmation activity. Chrome falls
-  // back to the private HTTPS folder link if PoolDrive's APK is not installed.
-  const intentUrl = 'intent://shortcut?ids=' + encodeURIComponent(ids.join(',')) +
-    '&name=' + encodeURIComponent(Array.from(it.name).slice(0, 120).join('')) +
-    '#Intent;scheme=pooldrive;package=io.github.dhbhojani12.pooldrive;S.browser_fallback_url=' +
-    encodeURIComponent(folderShortcutUrl(ids, true)) + ';end';
-  showModal(`<h2>Add to Home screen</h2><p class="sub">Open “${escH(it.name)}” directly in PoolDrive. This shortcut does not share the folder or change its permissions.</p>
-    ${android ? '<button class="primary" id="scPin" style="width:100%">Add to Android Home screen</button>' : ''}
-    <p class="note">You can also copy the private link and open it in your browser. Use its Add to Home screen / Create shortcut option if available, or save a bookmark. Installing the whole PWA opens its normal home page.</p>
+  const canShare = android && typeof navigator.share === 'function';
+  const intentUrl = shortcutIntentUrl(ids, it.name);
+  showModal(`<h2>Add to Home screen</h2><p class="sub">Open “${escH(it.name)}” directly in PoolDrive. The folder stays private.</p>
+    ${fallback ? '<p class="note" style="margin:0 0 12px">Android did not open the shortcut helper. If you have the latest PoolDrive APK, try the Share menu below. A browser link by itself does not create an icon.</p>' : ''}
+    ${android ? '<a id="scPin" href="' + escH(intentUrl) + '" style="display:block;text-align:center;text-decoration:none;background:var(--accent);color:white;border-radius:10px;padding:11px 14px;font-weight:600;margin-bottom:8px">Add to Android Home screen</a>' : ''}
+    ${canShare ? '<button id="scShare" style="width:100%;margin-bottom:8px">Create shortcut via Android Share menu</button><p class="sub" style="margin:4px 0">Choose <b>Create PoolDrive shortcut</b> in the Share menu, then confirm on your launcher. This option needs the updated APK.</p>' : ''}
+    <p class="note">If you only use the browser, copy this private link, open it in Chrome and use its Add to Home screen / Create shortcut option if offered. The PWA cannot pin a native icon automatically.</p>
     <label class="field"><span>Folder link</span><input type="text" id="scUrl" readonly value="${escH(url)}"></label>
     <div class="right"><button data-close>Close</button><button id="scCopy">Copy link</button></div>`, 'shortcut');
-  if ($('#scPin')) $('#scPin').onclick = () => { location.href = intentUrl; };
+  if ($('#scShare')) $('#scShare').onclick = async () => {
+    try { await navigator.share(shortcutShareData(ids, it.name)); }
+    catch (err) { if (err?.name !== 'AbortError') toast('Could not open the Share menu. Try the direct Android button or copy the link.', true); }
+  };
   $('#scCopy').onclick = async () => {
     const input = $('#scUrl');
     try { await navigator.clipboard.writeText(url); toast('Folder link copied'); }
