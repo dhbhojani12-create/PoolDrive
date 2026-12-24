@@ -5,7 +5,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Bundle;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -75,18 +74,8 @@ public class StartActivity extends Activity {
 
     void openPoolDrive() {
         Intent i = new Intent(this, LauncherActivity.class);
-        String ids = FolderShortcutActivity.OPEN_FOLDER.equals(getIntent().getAction())
-                ? FolderShortcutActivity.validatedIds(getIntent().getStringExtra(FolderShortcutActivity.EXTRA_FOLDER_IDS))
-                : null;
-        if (ids != null) {
-            Uri url = Uri.parse(getString(R.string.launchUrl)).buildUpon()
-                    .encodedFragment("folder=" + ids).build();
-            i.setAction(Intent.ACTION_VIEW);
-            i.setData(url);
-        } else {
-            i.setAction(Intent.ACTION_MAIN);
-            i.addCategory(Intent.CATEGORY_LAUNCHER);
-        }
+        i.setAction(Intent.ACTION_MAIN);
+        i.addCategory(Intent.CATEGORY_LAUNCHER);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);   // always a fresh start, never an old share
         startActivity(i);
         finish();
