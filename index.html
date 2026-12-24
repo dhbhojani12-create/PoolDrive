@@ -680,7 +680,7 @@ function accountsChanged() {
   if (scan && live().some(a => !scan.scanned.includes(a.email))) scan = null;
   fcache.clear(); renderSpace(); updateBanner();
   if ($('#modal').dataset.view === 'accounts') showAccounts();
-  reload();
+  if (pendingFolderShortcut) openPendingFolderShortcut(); else reload();
 }
 
 /* ---------------- Merged folders ---------------- */
@@ -745,6 +745,7 @@ let items = [], view = [], loadSeq = 0, loading = false, searchQ = '';
 let mode = 'files';   // files | photos | vault | recent | locked | analysis
 function setMode(m) {
   if (m === 'trash') return trashMenu();
+  cancelFolderShortcut();
   mode = m; document.body.classList.remove('phsel');
   if (m !== 'files') clearSearch();
   document.querySelectorAll('[data-nav]').forEach(b => b.classList.toggle('on', b.dataset.nav === mode));
@@ -849,8 +850,8 @@ async function mergedStack(names) {
   for (const n of names) {
     const refs = locRefs(st[st.length - 1]); const found = [];
     await Promise.allSettled(refs.map(async r => {
-      const q = await api(accBy(r.email), 'files?' + qs({ q: `name='${escQ(n)}' and '${r.id}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id,appProperties)' }));
-      q.files.forEach(f => found.push({ email: r.email, id: f.id, locked: isLockedF(f) }));
+      const q = await api(accBy(r.email), 'files?' + qs({ q: `name='${escQ(n)}' and '${r.id}' in parents and mimeType='${FOLDER}' and trashed=false`, fields: 'files(id,appProperties)', pageSize: 1000 }));
+      q.files.filter(f => !isVaultF(f)).forEach(f => found.push({ email: r.email, id: f.id, locked: isLockedF(f) }));
     }));
     if (!found.length) break;
     st.push({ name: n, refs: found.map(({ email, id }) => ({ email, id })), locked: found.some(f => f.locked) });
@@ -862,14 +863,131 @@ function toFilesMode() {
   if (mode !== 'files') { mode = 'files'; document.querySelectorAll('[data-nav]').forEach(b => b.classList.toggle('on', b.dataset.nav === 'files')); }
 }
 async function navigateNames(names) {
+  cancelFolderShortcut();
   toFilesMode(); stack = [stack[0]];
   loading = true; renderCrumbs(); renderList();          // instant feedback while the path is looked up
   stack = await mergedStack(names);
   loading = false; reload();
 }
+
+/* ---------------- Private folder shortcuts ---------------- */
+// A shortcut contains only stable Drive folder IDs in a URL fragment. No access tokens,
+// account emails, passwords or sharing permissions are stored in it.
+const SHORTCUT_ID = /^[A-Za-z0-9_-]{10,160}$/;
+let pendingFolderShortcut = null;
+function shortcutIds(value) {
+  if (typeof value !== 'string' || !value || value.length > 2000) return [];
+  const ids = value.split(',');
+  if (ids.length > 32 || ids.some(id => !SHORTCUT_ID.test(id))) return [];
+  return [...new Set(ids)].sort();
+}
+function folderShortcutUrl(ids, help = false) {
+  const u = new URL('./', location.href);
+  u.hash = 'folder=' + ids.join(',') + (help ? '&shortcutHelp=1' : '');
+  return u.href;
+}
+function cancelFolderShortcut() {
+  pendingFolderShortcut = null;
+  if (new URLSearchParams(location.hash.slice(1)).has('folder')) {
+    history.replaceState(history.state, '', location.pathname + location.search);
+  }
+}
+// Resolve an actual ID on an authorized account, verifying the entire path to My Drive.
+// This avoids navigating to an unrelated same-name folder if the original was removed.
+async function shortcutFolderPath(a, id) {
+  const get = key => api(a, 'files/' + encodeURIComponent(key) + '?fields=id,name,mimeType,parents,trashed,appProperties');
+  let f = await get(id);
+  const root = await api(a, 'files/root?fields=id');
+  const names = [], seen = new Set();
+  while (f.id !== root.id) {
+    if (seen.size >= 40 || seen.has(f.id) || f.trashed || f.mimeType !== FOLDER || isVaultF(f) ||
+        typeof f.name !== 'string' || !f.parents || f.parents.length !== 1) throw new Error('Folder is unavailable');
+    seen.add(f.id); names.unshift(f.name);
+    if (f.parents[0] === root.id) return names;
+    f = await get(f.parents[0]);
+  }
+  if (!names.length) throw new Error('Folder is unavailable');
+  return names;
+}
+async function resolveFolderShortcut(ids, accs) {
+  // Try each backing ID against connected accounts. At least one original ID must
+  // survive; then rebuild the normal merged path, including other live accounts.
+  for (const id of ids) {
+    const paths = await Promise.allSettled(accs.map(async a => ({ a, names: await shortcutFolderPath(a, id) })));
+    for (const p of paths) {
+      if (p.status !== 'fulfilled') continue;
+      const { a, names } = p.value;
+      const st = await mergedStack(names);
+      if (st.length === names.length + 1 && st[st.length - 1].refs.some(r => r.email === a.email && r.id === id)) return st;
+    }
+  }
+  return null;
+}
+async function openPendingFolderShortcut() {
+  const request = pendingFolderShortcut;
+  if (!request) return reload();
+  toFilesMode(); stack = [{ name: 'All files', refs: null }]; selected.clear();
+  document.body.dataset.mode = 'files';
+  if (!cfg.clientId || !live().length) {
+    await reload();
+    if (pendingFolderShortcut === request) toast('Connect your Google accounts to open this folder shortcut.', true);
+    return;
+  }
+  const seq = ++loadSeq;
+  loading = true; renderCrumbs(); renderList();
+  let target = null;
+  try { target = await resolveFolderShortcut(request.ids, live()); } catch (err) { console.warn('Folder shortcut:', err); }
+  if (seq !== loadSeq || pendingFolderShortcut !== request) return; // user navigated or another shortcut arrived
+  loading = false;
+  if (target) {
+    stack = target;
+    // Re-resolve the pooled folder when additional accounts are reconnected.
+    if (accounts.every(isLive)) pendingFolderShortcut = null;
+    await reload();
+    if (request.help) toast('In your browser menu, choose Add to Home screen → Create shortcut, if available.');
+  } else {
+    if (accounts.every(isLive)) pendingFolderShortcut = null;
+    await reload();
+    toast(accounts.some(a => !isLive(a)) ? 'Reconnect the account containing this folder to open the shortcut.' :
+      'Folder shortcut unavailable. The folder may have been deleted or access removed.', true);
+  }
+}
+function readFolderShortcut() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (!p.has('folder')) return false;
+  const ids = shortcutIds(p.get('folder'));
+  if (!ids.length) { cancelFolderShortcut(); toast('Invalid folder shortcut.', true); return false; }
+  pendingFolderShortcut = { ids, help: p.get('shortcutHelp') === '1' };
+  return true;
+}
+function showFolderShortcut(it) {
+  const ids = shortcutIds((it.refs || []).map(r => r.id).join(','));
+  if (!ids.length) return toast('This folder cannot be added as a shortcut.', true);
+  const url = folderShortcutUrl(ids);
+  const android = /Android/i.test(navigator.userAgent);
+  // An explicit user tap opens the native confirmation activity. Chrome falls
+  // back to the private HTTPS folder link if PoolDrive's APK is not installed.
+  const intentUrl = 'intent://shortcut?ids=' + encodeURIComponent(ids.join(',')) +
+    '&name=' + encodeURIComponent(Array.from(it.name).slice(0, 120).join('')) +
+    '#Intent;scheme=pooldrive;package=io.github.dhbhojani12.pooldrive;S.browser_fallback_url=' +
+    encodeURIComponent(folderShortcutUrl(ids, true)) + ';end';
+  showModal(`<h2>Add to Home screen</h2><p class="sub">Open “${escH(it.name)}” directly in PoolDrive. This shortcut does not share the folder or change its permissions.</p>
+    ${android ? '<button class="primary" id="scPin" style="width:100%">Add to Android Home screen</button>' : ''}
+    <p class="note">You can also copy the private link and open it in your browser. Use its Add to Home screen / Create shortcut option if available, or save a bookmark. Installing the whole PWA opens its normal home page.</p>
+    <label class="field"><span>Folder link</span><input type="text" id="scUrl" readonly value="${escH(url)}"></label>
+    <div class="right"><button data-close>Close</button><button id="scCopy">Copy link</button></div>`, 'shortcut');
+  if ($('#scPin')) $('#scPin').onclick = () => { location.href = intentUrl; };
+  $('#scCopy').onclick = async () => {
+    const input = $('#scUrl');
+    try { await navigator.clipboard.writeText(url); toast('Folder link copied'); }
+    catch { input.focus(); input.select(); toast('Select and copy the folder link.'); }
+  };
+}
+
 // Open a folder found by the Analysis scan: show it straight away from what the scan knows,
 // then quietly add the same-name folders from the other accounts.
 function openScannedFolder(f) {
+  cancelFolderShortcut();
   const levels = [...(f.pathChain || []), { name: f.name, id: f.id, locked: !!f.locked }];
   toFilesMode();
   stack = [{ name: 'All files', refs: null }, ...levels.map(l => ({ name: l.name, refs: [{ email: f.email, id: l.id }], locked: !!l.locked }))];
@@ -881,6 +999,7 @@ function openScannedFolder(f) {
   }).catch(() => {});
 }
 async function goToLocation(it) {
+  cancelFolderShortcut();
   const a = accBy(it.email);
   try {
     const target = it.kind === 'folder' ? it.id : (it.parents || [])[0];
@@ -932,7 +1051,7 @@ function crumbMenu(anchor) {
   const r = anchor.getBoundingClientRect();
   m.style.left = Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)) + 'px';
   m.style.top = (r.bottom + 4) + 'px';
-  m.onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; closeMenu(); stack = stack.slice(0, +b.dataset.c + 1); reload(); };
+  m.onclick = e => { const b = e.target.closest('[data-c]'); if (!b) return; closeMenu(); cancelFolderShortcut(); stack = stack.slice(0, +b.dataset.c + 1); reload(); };
 }
 
 function sortedItems() {
@@ -1556,6 +1675,7 @@ function handleErr(e) {
 
 function openItem(it) {
   if (it.kind === 'folder') {
+    cancelFolderShortcut();
     if (it.fromSearch) return goToLocation(it);
     stack.push({ name: it.name, refs: it.refs, locked: !!it.locked }); reload(); window.scrollTo(0, 0); return;
   }
@@ -1704,7 +1824,7 @@ async function newFolder() {
 function openMenu(it, anchor) {
   const m = $('#menu');
   const acts = it.kind === 'folder'
-    ? [['open', 'Open'], ['link', 'Share link…'], ['dlzip', 'Download (.zip)'], ['move', 'Move to…'], ['rename', 'Rename'], ['info', 'Details'], it.locked ? ['unlock', '🔓 Unlock folder'] : ['lock', '🔒 Lock folder'], '-', ['delete', 'Move to trash']]
+    ? [['open', 'Open'], ['shortcut', 'Add to Home screen'], ['link', 'Share link…'], ['dlzip', 'Download (.zip)'], ['move', 'Move to…'], ['rename', 'Rename'], ['info', 'Details'], it.locked ? ['unlock', '🔓 Unlock folder'] : ['lock', '🔒 Lock folder'], '-', ['delete', 'Move to trash']]
     : [['open', 'Open'], ...(canShareOut ? [['share', 'Share…']] : []), ['link', 'Share link…'], ['download', 'Download'], ['move', 'Move to…'], ['rename', 'Rename'], ['info', 'Details'], ...(it.fromSearch ? [['locate', 'Show in folder']] : []), ['drive', 'Open in Google Drive'], '-', ['delete', 'Move to trash']];
   m.innerHTML = acts.map(a => a === '-' ? '<hr>' : `<button data-act="${a[0]}" class="${a[0] === 'delete' ? 'danger' : ''}">${a[1]}</button>`).join('');
   m.classList.remove('hidden');
@@ -1714,7 +1834,7 @@ function openMenu(it, anchor) {
   m.onclick = e => {
     const act = e.target.closest('[data-act]')?.dataset.act; if (!act) return;
     closeMenu();
-    ({ open: () => openItem(it), download: () => downloadFile(it), dlzip: () => downloadMany([it]), share: () => shareFile(it), link: () => shareLinkDialog(it), rename: () => renameItem(it), info: () => showInfo(it), move: () => showMovePicker(selected.has(ikey(it)) ? [...selected.values()] : [it]),
+    ({ open: () => openItem(it), download: () => downloadFile(it), dlzip: () => downloadMany([it]), shortcut: () => showFolderShortcut(it), share: () => shareFile(it), link: () => shareLinkDialog(it), rename: () => renameItem(it), info: () => showInfo(it), move: () => showMovePicker(selected.has(ikey(it)) ? [...selected.values()] : [it]),
        lock: () => setLock(it, true), unlock: () => setLock(it, false),
        locate: () => goToLocation(it), drive: () => window.open(driveLink(it), '_blank', 'noopener'), delete: () => deleteItem(it) })[act]();
   };
@@ -2052,6 +2172,7 @@ $('#crumbs').addEventListener('click', e => {
   const more = e.target.closest('[data-cm]');
   if (more) { e.stopPropagation(); return crumbMenu(more); }
   const c = e.target.closest('[data-c]')?.dataset.c; if (c == null) return;
+  cancelFolderShortcut();
   if (c === 'clear') { clearSearch(); return reload(); }
   stack = stack.slice(0, +c + 1); reload();
 });
@@ -2059,6 +2180,7 @@ let searchTimer;
 $('#search').addEventListener('input', e => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    cancelFolderShortcut();
     searchQ = e.target.value.trim();
     if (searchQ && mode === 'analysis') { mode = 'files'; document.querySelectorAll('[data-nav]').forEach(b => b.classList.toggle('on', b.dataset.nav === 'files')); }
     reload();
@@ -2093,7 +2215,7 @@ addEventListener('resize', closeMenu);
 addEventListener('scroll', closeMenu, true);
 addEventListener('beforeunload', e => { if (jobs.some(j => j.status === 'uploading' || j.status === 'waiting')) { e.preventDefault(); e.returnValue = ''; } });
 // re-check sign-in state every minute (tokens last ~1 hour)
-setInterval(async () => { try { if (await refreshAll()) renderSpace(); } catch {} updateBanner(); if ($('#modal').dataset.view === 'accounts') showAccounts(); }, 60000);
+setInterval(async () => { try { if (await refreshAll()) { renderSpace(); if (pendingFolderShortcut) openPendingFolderShortcut(); } } catch {} updateBanner(); if ($('#modal').dataset.view === 'accounts') showAccounts(); }, 60000);
 
 function toast(msg, err) {
   const t = document.createElement('div'); t.className = 'toast' + (err ? ' err' : ''); t.textContent = msg;
@@ -2585,7 +2707,12 @@ $('#list').addEventListener('click', async e => {
 const setHH = () => document.documentElement.style.setProperty('--hh', ($('.mobile-top').offsetHeight || 0) + 'px');
 setHH(); addEventListener('resize', setHH);
 renderSpace();
-(async () => { try { await refreshAll(); } catch {} renderSpace(); updateBanner(); reload(); shareSweep(); })();
+if (!/[?&]share=1/.test(location.search)) readFolderShortcut();
+addEventListener('hashchange', () => {
+  if (readFolderShortcut()) openPendingFolderShortcut();
+  else pendingFolderShortcut = null;
+});
+(async () => { try { await refreshAll(); } catch {} renderSpace(); updateBanner(); if (pendingFolderShortcut) openPendingFolderShortcut(); else reload(); shareSweep(); })();
 setInterval(() => shareSweep(), 30 * 60e3);
 if (!cfg.clientId) showSetup();
 

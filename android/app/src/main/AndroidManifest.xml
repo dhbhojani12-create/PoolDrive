@@ -28,6 +28,20 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Explicit request from the Android browser; always asks the user before pinning. -->
+        <activity
+            android:name=".FolderShortcutActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="@string/app_name"
+            android:theme="@android:style/Theme.Material.Light.Dialog.Alert">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="pooldrive" android:host="shortcut" />
+            </intent-filter>
+        </activity>
         <!-- Opens PoolDrive (from the icon, through StartActivity) -->
         <activity
             android:name="com.google.androidbrowserhelper.trusted.LauncherActivity"
